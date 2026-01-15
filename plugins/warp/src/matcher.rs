@@ -1,6 +1,6 @@
 use crate::cache::cached_constraints;
 use crate::container::{Container, SourceId};
-use crate::convert::to_bn_type;
+use crate::convert::to_bn_type_with_view;
 use binaryninja::architecture::Architecture as BNArchitecture;
 use binaryninja::binary_view::{BinaryView, BinaryViewExt};
 use binaryninja::function::Function as BNFunction;
@@ -248,10 +248,11 @@ impl Matcher {
                     // Adds the ref'd type to the view.
                     match (c.guid, &c.name, resolved_ty) {
                         (Some(guid), Some(name), Some(ref_ty)) => {
+                            let bn_ty = to_bn_type_with_view(Some(arch), &ref_ty, Some(view));
                             view.define_auto_type_with_id(
                                 name,
                                 &guid.to_string(),
-                                &to_bn_type(Some(arch), &ref_ty),
+                                &bn_ty,
                             );
                         }
                         (Some(_guid), Some(_name), None) => {

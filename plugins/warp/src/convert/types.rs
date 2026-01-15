@@ -1,7 +1,7 @@
 use crate::cache::{cached_type_reference, TypeRefID};
 use binaryninja::architecture::Architecture as BNArchitecture;
 use binaryninja::architecture::ArchitectureExt;
-use binaryninja::binary_view::BinaryView;
+use binaryninja::binary_view::{BinaryView, BinaryViewExt};
 use binaryninja::calling_convention::CoreCallingConvention as BNCallingConvention;
 use binaryninja::confidence::Conf as BNConf;
 use binaryninja::confidence::MAX_CONFIDENCE;
@@ -281,6 +281,18 @@ pub fn to_bn_calling_convention<A: BNArchitecture>(
 
 // Always pass the architecture unless you know what you're doing!
 pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef<BNType> {
+    to_bn_type_with_view(arch, ty, None)
+}
+
+/// Converts a WARP Type to a Binary Ninja Type.
+///
+/// When `view` is provided, base struct sizes can be resolved by looking up
+/// the actual type definition in the view.
+pub fn to_bn_type_with_view<A: BNArchitecture + Copy>(
+    arch: Option<A>,
+    ty: &Type,
+    view: Option<&BinaryView>,
+) -> BNRef<BNType> {
     let bits_to_bytes = |val: u64| val / 8;
     let addr_size = arch.map(|a| a.address_size()).unwrap_or(8) as u64;
     match &ty.class {
@@ -299,7 +311,7 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
             BNType::float(width as usize)
         }
         TypeClass::Pointer(ref c) => {
-            let child_type = to_bn_type(arch, &c.child_type);
+            let child_type = to_bn_type_with_view(arch, &c.child_type, view);
             let ptr_width = c.width.map(|w| bits_to_bytes(w as _)).unwrap_or(addr_size);
             // TODO: Child type confidence
             let constant = ty.is_const();
@@ -309,7 +321,7 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
             BNType::pointer_of_width(&child_type, ptr_width as usize, constant, volatile, None)
         }
         TypeClass::Array(c) => {
-            let member_type = to_bn_type(arch, &c.member_type);
+            let member_type = to_bn_type_with_view(arch, &c.member_type, view);
             // TODO: How to handle DST array (length is None)
             BNType::array(&member_type, c.length.unwrap_or(0))
         }
@@ -319,8 +331,10 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
             // TODO: Alignment
             // TODO: Other modifiers?
             let mut base_structs: Vec<BNBaseStructure> = Vec::new();
+            let mut member_extents: Vec<u64> = Vec::new();
             for member in &c.members {
-                let member_type = BNConf::new(to_bn_type(arch, &member.ty), u8::MAX);
+                let member_bn_ty = to_bn_type_with_view(arch, &member.ty, view);
+                let member_type = BNConf::new(member_bn_ty.clone(), u8::MAX);
                 let member_name = member.name.to_owned().unwrap_or("field_OFFSET".into());
                 let member_offset = bits_to_bytes(member.offset);
                 let member_access = if member
@@ -339,25 +353,37 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
                 {
                     // Add member as a base structure to inherit its fields.
                     match &member.ty.class {
-                        TypeClass::Referrer(c) => {
+                        TypeClass::Referrer(ref_class) => {
                             // We only support base structures with a referrer right now.
                             let base_struct_ntr_name =
-                                c.name.to_owned().unwrap_or("base_UNKNOWN".into());
-                            let base_struct_ntr = match c.guid {
+                                ref_class.name.to_owned().unwrap_or("base_UNKNOWN".into());
+                            let base_struct_ntr = match ref_class.guid {
                                 Some(guid) => BNNamedTypeReference::new_with_id(
                                     NamedTypeReferenceClass::UnknownNamedTypeClass,
                                     &guid.to_string(),
-                                    base_struct_ntr_name,
+                                    base_struct_ntr_name.clone(),
                                 ),
                                 None => BNNamedTypeReference::new(
                                     NamedTypeReferenceClass::UnknownNamedTypeClass,
-                                    base_struct_ntr_name,
+                                    base_struct_ntr_name.clone(),
                                 ),
                             };
+                            // Resolve base struct size from view. Referrer types don't carry
+                            // size info, so we look up the actual type by GUID or name.
+                            let base_struct_size = member.ty.size().unwrap_or_else(|| {
+                                view.and_then(|bv| {
+                                    ref_class
+                                        .guid
+                                        .and_then(|guid| bv.type_by_id(&guid.to_string()))
+                                        .or_else(|| bv.type_by_name(&base_struct_ntr_name))
+                                        .map(|t| t.width())
+                                })
+                                .unwrap_or(0)
+                            });
                             base_structs.push(BNBaseStructure::new(
                                 base_struct_ntr,
                                 member_offset,
-                                member.ty.size().unwrap_or(0),
+                                base_struct_size,
                             ))
                         }
                         _ => {
@@ -369,6 +395,23 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
                         }
                     }
                 } else {
+                    // Track member extent for width calculation.
+                    // NTR types have width 0 until resolved, so look up from view if needed.
+                    let mut member_width = member_bn_ty.width();
+                    if member_width == 0 {
+                        if let Some(bv) = view {
+                            if let TypeClass::Referrer(ref_class) = &member.ty.class {
+                                let type_name = ref_class.name.as_deref().unwrap_or("");
+                                member_width = ref_class
+                                    .guid
+                                    .and_then(|guid| bv.type_by_id(&guid.to_string()))
+                                    .or_else(|| bv.type_by_name(type_name))
+                                    .map(|t| t.width())
+                                    .unwrap_or(0);
+                            }
+                        }
+                    }
+                    member_extents.push(member_offset + member_width);
                     builder.insert_member(
                         BNStructureMember::new(
                             member_type,
@@ -382,6 +425,18 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
                 }
             }
             builder.base_structures(&base_structs);
+            // BN doesn't automatically include base struct sizes in width calculation.
+            // We need to explicitly set the width to account for both base structs and members.
+            let base_struct_extent = base_structs
+                .iter()
+                .map(|bs| bs.offset + bs.width)
+                .max()
+                .unwrap_or(0);
+            let member_extent = member_extents.iter().copied().max().unwrap_or(0);
+            let final_width = std::cmp::max(base_struct_extent, member_extent);
+            if final_width > 0 {
+                builder.width(final_width);
+            }
             BNType::structure(&builder.finalize())
         }
         TypeClass::Enumeration(c) => {
@@ -402,7 +457,7 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
             let mut builder = BNStructureBuilder::new();
             builder.structure_type(BNStructureType::UnionStructureType);
             for member in &c.members {
-                let member_type = BNConf::new(to_bn_type(arch, &member.ty), u8::MAX);
+                let member_type = BNConf::new(to_bn_type_with_view(arch, &member.ty, view), u8::MAX);
                 let member_name = member.name.to_owned();
                 // TODO: Member access
                 let member_access = BNMemberAccess::PublicAccess;
@@ -422,7 +477,7 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
         TypeClass::Function(c) => {
             let return_type = if !c.out_members.is_empty() {
                 // TODO: WTF
-                to_bn_type(arch, &c.out_members[0].ty)
+                to_bn_type_with_view(arch, &c.out_members[0].ty, view)
             } else {
                 BNType::void()
             };
@@ -430,7 +485,7 @@ pub fn to_bn_type<A: BNArchitecture + Copy>(arch: Option<A>, ty: &Type) -> BNRef
                 .in_members
                 .iter()
                 .map(|member| {
-                    let member_type = to_bn_type(arch, &member.ty);
+                    let member_type = to_bn_type_with_view(arch, &member.ty, view);
                     let name = member.name.clone();
                     // TODO: Location AND fix default param name
                     BNFunctionParameter::new(member_type, name.unwrap_or("param_IDK".into()), None)

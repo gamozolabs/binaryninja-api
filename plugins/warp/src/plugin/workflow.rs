@@ -196,6 +196,23 @@ pub fn run_matcher(view: &BinaryView) {
                 // match if we have not already done so in a previous round.
                 // TODO: What if the new round changes the matched function metadata? Unlikely but possible.
                 if matcher_results.insert(function.start()) {
+                    // Import referenced types from the container before caching the match.
+                    // This ensures types are in the view when the function type is applied.
+                    let arch = function.arch();
+                    if let Some(func_ty) = &matched_function.ty {
+                        for source in &sources {
+                            matcher.add_type_to_view(container, source, &view, arch, func_ty);
+                        }
+                    }
+                    // Also import variable types.
+                    for var in &matched_function.variables {
+                        if let Some(var_ty) = &var.ty {
+                            for source in &sources {
+                                matcher.add_type_to_view(container, source, &view, arch, var_ty);
+                            }
+                        }
+                    }
+
                     // We were able to find a match, add it to the match cache and then mark the function
                     // as requiring updates; this is so that we know about it in the applier activity.
                     insert_cached_function_match(function, Some(matched_function));
@@ -313,7 +330,7 @@ pub fn insert_workflow() -> Result<(), ()> {
             // otherwise we will wipe over user type info.
             if !function.has_user_type() {
                 if let Some(func_ty) = &matched_function.ty {
-                    function.set_auto_type(&to_bn_type(Some(function.arch()), func_ty));
+                    function.set_user_type(&to_bn_type(Some(function.arch()), func_ty));
                 } else if !function.has_explicitly_defined_type() {
                     // Attempt to retrieve the type information from the named platform functions.
                     // NOTE: We check `has_explicitly_defined_type` because after applying imported type
